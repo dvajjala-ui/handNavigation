@@ -177,3 +177,43 @@ deploy/free-vm/earn-topics.sh memes indian_memes hinglish_memes reaction_memes b
 Collections now keep each picture's **largest advertised rendition**: the biggest `srcset` entry, for example
 Pinterest's `originals`/`736x` instead of the 236 px grid preview. It falls back to the displayed URL if that file
 can't be read, and it still counts one file per displayed picture. Stickers are 512 px, so the bigger source matters.
+
+### Random topics lean towards what became stickers (8 December 2026)
+
+A random-topic job (the *Daily Pinterest rotation*) still chooses only among topics that are enabled and verified on
+its source, one topic per job and day. The choice is now weighted by what StickerDock made of each topic's earlier
+pictures: `topic_for()` joins `collected_images` to StickerDock's `source_images` on `sha256` and counts, per topic,
+pictures that became a sticker (`used`) and pictures StickerDock finished without one (`rejected`, `failed`).
+Pictures still queued or being analysed, and taken-down ones, are not counted. Counts from all sources are pooled.
+
+    weight = max(0.05, (used + 2) / (used + not_used + 4))
+
+That is the mean of a Beta(2, 2) prior updated with those counts. A topic with no outcomes yet starts at 0.5, one
+whose pictures all became stickers approaches 1, and one that never yields sinks towards 0.05 but not below it, so it
+is still tried now and then. On the 8 December counts the six meme and funny-animal topics get about 92% of days, and
+travel or architecture under 1% each. The pick is still seeded by job id and date, so a restart picks the same topic
+unless the counts changed in between.
+Without StickerDock (`public.source_images` absent), or if that lookup fails, the choice is uniform exactly as before.
+The counts cover all time, so a StickerDock rule change (animal stickers were switched off on 3 December) shows up
+only as new outcomes arrive. Switching a topic off (`collection_topics.enabled = false`) removes it at once.
+
+The 18+ humour topics (`adult_humor`, `dark_memes`, `dirty_jokes`, `boys_memes`, `girls_memes`, `bro_code`) are never
+picked until their Pinterest source is verified on the VM. Each needs one signed-in 20-image batch that verifies and
+is imported (`deploy/free-vm/earn-topics.sh adult_humor dark_memes dirty_jokes boys_memes girls_memes bro_code`).
+After that it joins the rotation at the starting weight of 0.5.
+
+To see the weights the next pick will use (read-only), from the repository root on the VM:
+
+```sh
+windows-agent/.venv/bin/python - <<'PY'
+import sys; sys.path[:0] = ['windows-agent', '.']
+from core.collections import CollectionDB, topic_weight
+db = CollectionDB()
+with db.connect() as c:
+    counts = db.topic_yields(c)
+    print('uniform: no source_images' if counts is None else 'weighted by StickerDock outcomes')
+    for r in c.execute('select key from public.collection_topics where enabled and pinterest_verified order by key'):
+        used, not_used = (counts or {}).get(r['key'], (0, 0))
+        print(r['key'], used, not_used, round(topic_weight(used, not_used), 3))
+PY
+```

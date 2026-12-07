@@ -28,6 +28,9 @@ BUCKET='handnavigate-images'
 ROOT=Path(__file__).resolve().parents[1]
 TOPIC=re.compile(r'^[a-z][a-z0-9_]{1,39}$')
 TIME=re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
+# A random job leans towards topics whose earlier pictures became StickerDock stickers (topic_weight).
+YIELD_PRIOR=(2,2)   # Beta prior pseudo-counts (used, not used): a topic with no outcomes yet starts at weight 0.5
+YIELD_FLOOR=0.05    # no verified topic weighs less than this, so none is starved forever
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -53,6 +56,23 @@ def config(path=None):
     if not values['SUPABASE_SECRET_KEY'].startswith('sb_secret_'):
         raise ValueError('A server-only Supabase secret key is required for private Storage.')
     return values
+
+
+def topic_weight(used,not_used):
+    """A topic's expected sticker yield: the Beta(2,2) posterior mean of used/(used+not used), at least YIELD_FLOOR."""
+    prior_used,prior_not_used=YIELD_PRIOR
+    return max(YIELD_FLOOR,(used+prior_used)/(used+not_used+prior_used+prior_not_used))
+
+
+def choose_topic(rows,seed,yields=None):
+    """One of `rows` (only enabled topics verified on the job's source), the same for the same seed and counts.
+
+    `yields` maps a topic key to its StickerDock (used, not used) counts. None means there is nothing to learn
+    from, and every row is equally likely, exactly as before yield weighting.
+    """
+    pick=random.Random(seed)
+    if yields is None:return pick.choice(rows)
+    return pick.choices(rows,weights=[topic_weight(*yields.get(row['key'],(0,0))) for row in rows])[0]
 
 
 class CollectionDB:
@@ -251,6 +271,22 @@ class CollectionDB:
                 due.append((job,local.date()))
         return due
 
+    def topic_yields(self,db):
+        """StickerDock's outcome for each topic's pictures, {topic_key: (used, not used)}, joined on sha256.
+
+        `used` became a sticker; `rejected` and `failed` finished without one. Pictures still in StickerDock's queue
+        (new, screened, analyzing, analyzed) or taken down are not counted, and sources are pooled per topic.
+        None when this project has no StickerDock `source_images` table (HandNavigate on its own).
+        """
+        if not db.execute("select to_regclass('public.source_images') is not null as present").fetchone()['present']:
+            return None
+        rows=db.execute('''select c.topic_key,
+                count(*) filter (where s.status='used') as used,
+                count(*) filter (where s.status in ('rejected','failed')) as not_used
+              from public.collected_images c join public.source_images s on s.sha256=c.sha256
+              group by c.topic_key''').fetchall()
+        return {row['topic_key']:(row['used'],row['not_used']) for row in rows}
+
     def topic_for(self,job,day=None):
         column=source_config(job['source'])['verified_column']
         with self.connect() as db:
@@ -259,7 +295,12 @@ class CollectionDB:
                 if not rows:raise ValueError('No verified topics are available for random selection on that source.')
                 # Stable within one occurrence, independent of process restarts.
                 seed=f"{job['id']}:{day or datetime.now(timezone.utc).date()}"
-                return random.Random(seed).choice(rows)
+                # Weighting only steers the choice among those rows; a failed lookup must not cost the day's batch.
+                # The savepoint keeps this connection's transaction usable after such a failure.
+                try:
+                    with db.transaction():yields=self.topic_yields(db)
+                except psycopg.Error:yields=None
+                return choose_topic(rows,seed,yields)
             row=db.execute('select * from public.collection_topics where key=%s and enabled',(job['topic_key'],)).fetchone()
             if not row:raise ValueError('The selected topic is unavailable.')
             if not row[column]:raise ValueError('That topic has no verified '+source_config(job['source'])['label']+' source yet.')

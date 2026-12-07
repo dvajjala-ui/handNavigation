@@ -78,6 +78,7 @@ For a general browser task, include the URL, goal and exact visible account/owne
 - Keep the process running, the PC awake and the required user session available. The core cannot wake a powered-off PC or bypass a locked desktop.
 - Optional current-user login startup: `Install-Startup.ps1`; remove with `Install-Startup.ps1 -Remove`. These scripts were authored, but no startup entry was installed on the developer PC.
 - Downtime produces at most one catch-up run, not a backlog of repeated effects. A failed, partial or uncertain run pauses its schedule.
+- A random-topic collection job picks among enabled, verified topics, weighted towards topics whose pictures became StickerDock stickers. Unverified topics, including the 18+ humour ones, are never picked. See [the remote runner notes](../deploy/free-vm/README.md#random-topics-lean-towards-what-became-stickers-8-december-2026).
 - A crash leaves an interrupted effect as `NEEDS_REVIEW`. Inspect the destination, then choose the explicit completed/absent resolution in History. Resolution is recorded as a human assertion; it is not retroactively counted as independent verification.
 - Reusing a request ID returns the original run. State is local to this runner's data folder. OS locks prevent two processes using the same folder. Separate machines do not share exactly-once guarantees.
 - Source state is in `runtime/data`; packaged state defaults to `%LOCALAPPDATA%\HandNavigateAgent`. These folders contain sensitive browser sessions, task inputs, logs and downloaded files. They are not source artifacts to share.
