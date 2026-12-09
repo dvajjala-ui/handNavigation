@@ -187,7 +187,7 @@ class BucketTests(unittest.TestCase):
         self.assertFalse([call for call in db.calls if call[0] == 'PUT'])
 
     def test_migration_only_widens_the_mime_check(self):
-        sql = (ROOT / 'migrations' / '003_motion_media.sql').read_text(encoding='utf-8')
+        sql = (ROOT / 'migrations' / '005_motion_media.sql').read_text(encoding='utf-8')
         for mime in ('image/jpeg', 'image/png', 'image/webp', 'image/gif', 'video/mp4'):
             self.assertIn("'" + mime + "'", sql)
         self.assertIn('drop constraint if exists collected_images_mime_type_check', sql)
@@ -236,6 +236,13 @@ class MotionCollectionTests(unittest.TestCase):
                               + card(444, 'still', f'/236x/dd/dd/dd/{hashes["d"]}.jpg')
                               + card(555, 'gif', f'/236x/ee/ee/ee/{hashes["e"]}.jpg')
                               + card(666, 'still', f'/236x/ff/ff/ff/{hashes["f"]}.jpg') + '</body></html>')
+                elif path == '/ranked':
+                    def sized(key, pair):
+                        return (f'<img src="/236x/{pair}/{hashes[key]}.jpg" width="180" height="180" srcset="/236x/{pair}/'
+                                f'{hashes[key]}.jpg 1x, /originals/{pair}/{hashes[key]}.{"gif" if key == "a" else "jpg"} 4x">')
+                    self.send('<html><body><div data-grid-item="true"><div data-test-id="pincard-gif-with-link">'
+                              f'<a href="/pin/811/">{sized("a", "aa/aa/aa")}</a></div></div><div data-grid-item="true">'
+                              f'<a href="/pin/812/">{sized("c", "cc/cc/cc")}</a></div></body></html>')
                 elif path == '/broken':
                     self.send('<html><body>' + ''.join(card(700 + i, 'still', f'/236x/00/00/00/{i:032x}.jpg') for i in range(10)) + '</body></html>')
                 elif path == f'/originals/aa/aa/aa/{hashes["a"]}.gif':
@@ -301,6 +308,14 @@ class MotionCollectionTests(unittest.TestCase):
         self.assertEqual([(i['pin_id'], i['kind'], i['mime']) for i in items],
                          [(pin, 'still', 'image/png') for pin in ('111', '222', '333', '555', '666')])
         self.assertEqual(self.media_hits, [])
+
+    def test_largest_rendition_brings_a_gif_pins_gif_on_any_topic_and_falls_back(self):
+        items, _, browser = self.run_collect('/ranked', 2, False)
+        self.assertEqual([(i['pin_id'], i['kind'], i['mime'], i.get('rendition')) for i in items],
+                         [('811', 'gif', 'image/gif', 'original'), ('812', 'still', 'image/png', None)])
+        # The still's 4x original could not be read, so its displayed rendition was kept and the miss noted.
+        self.assertTrue(items[1]['source'].endswith('/236x/cc/cc/cc/' + 'c' * 32 + '.jpg'))
+        self.assertIn('/originals/cc/cc/cc/', ' '.join(s['url'] for s in browser.skipped))
 
     def test_a_run_of_failures_still_ends_the_batch(self):
         with self.assertRaisesRegex(LiveError, 'not a valid bounded image'):

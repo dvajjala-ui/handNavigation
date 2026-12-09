@@ -25,7 +25,7 @@ from .policy import Policy
 from .sources import SOURCES, source_config, wants_motion
 
 BUCKET='handnavigate-images'
-# GIF and MP4 joined the stills on 2026-12-09 (migrations/003_motion_media.sql allows them in the table too).
+# GIF and MP4 joined the stills on 2026-12-09 (migrations/005_motion_media.sql allows them in the table too).
 BUCKET_MIMES=['image/jpeg','image/png','image/webp','image/gif','video/mp4']
 ROOT=Path(__file__).resolve().parents[1]
 TOPIC=re.compile(r'^[a-z][a-z0-9_]{1,39}$')
@@ -101,9 +101,10 @@ class CollectionDB:
         bucket=json.loads(raw)
         if bucket.get('public') is not False:
             raise RuntimeError('The collection bucket must be private.')
+        # Keep the allowed types current (an older bucket may predate GIF and MP4 support); idempotent and
+        # additive only: every type already allowed stays, and so do the privacy and the size limit.
         allowed=bucket.get('allowed_mime_types')
         if allowed and any(mime not in allowed for mime in BUCKET_MIMES):
-            # Additive only: keep every type already allowed, keep it private and keep its size limit.
             body={'public':False,'allowed_mime_types':sorted(set(allowed)|set(BUCKET_MIMES)),
                   'file_size_limit':bucket.get('file_size_limit') or 26214400}
             self.storage('PUT','bucket/'+BUCKET,json.dumps(body).encode(),'application/json')

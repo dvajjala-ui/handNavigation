@@ -49,7 +49,8 @@ def media_metadata(data: bytes, still_limits: dict, motion_limits: dict = MOTION
     if kind == 'mp4':
         return mp4_metadata(data, motion_limits)
     meta = image_metadata(data, still_limits)
-    return {**meta, 'frames': 1, 'duration_ms': 0, 'animated': False}
+    frames = meta.get('frames') or 1  # an animated WebP keeps its frame count from the still decoder
+    return {**meta, 'frames': frames, 'duration_ms': 0, 'animated': frames > 1}
 
 
 def _common(data, fmt, mime, extension, width, height, frames, duration_ms, animated, **extra):
