@@ -5,12 +5,36 @@ import re
 import time
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 from handnavigate.transfer.files import image_metadata, read_url
-from handnavigate.live.contracts import Scope
+from handnavigate.live.contracts import LiveError, Scope
+from .media import MOTION_LIMITS, media_metadata, original_gif_url, pin_media
 from .models import origin
 
 LIMITS={'max_bytes':25*1024*1024,'max_pixels':40_000_000,'min_width':128,'min_height':128}
+MOTION_KINDS=('gif','video')
+# A run of failed pictures in a row means the source or network is down, not one bad file: stop then.
+MAX_FAILURES_IN_A_ROW=8
+# One displayed picture -> one candidate, with its pin id and what the card says it is. Pinterest marks GIF
+# pins `pincard-gif-*` and video/story pins `pincard-storyPin-*` (or shows a <video>); the grid image itself is
+# always a still thumbnail.
+PIN_CANDIDATES=r'''els => els.slice(0,300).flatMap(e=>{
+  const i=e.tagName==='IMG'?e:e.querySelector('img');if(!i)return [];
+  if(!i.checkVisibility()||i.closest('[data-test-id="gated-pin-image"],[hidden],[aria-hidden="true"]'))return [];
+  const urls=[i.currentSrc,i.src,...(i.srcset||'').split(',').map(s=>s.trim().split(/\s+/)[0])];
+  const a=i.closest('a[href]');if(a&&/\.(png|jpe?g|webp)(\?|$)/i.test(a.href))urls.unshift(a.href);
+  const url=urls.filter(u=>/^https?:/.test(u))[0];if(!url)return [];
+  const pin=(a&&a.href.match(/\/pin\/(\d{1,25})\//)||[])[1]||'';
+  const card=i.closest('[data-grid-item],[role="listitem"],[data-test-id="pin"]')||(a&&a.parentElement)||i;
+  const marks=Array.from(card.querySelectorAll('[data-test-id]')).map(x=>x.getAttribute('data-test-id')||'');
+  const kind=marks.some(m=>m.startsWith('pincard-gif'))?'gif':
+    (marks.some(m=>m.startsWith('pincard-storyPin')||m.startsWith('pincard-video'))||card.querySelector('video'))?'video':'still';
+  return [{url,pin,kind}];})'''
+# Same-origin read of one pin page from inside the signed-in page (the route guard still checks it).
+PIN_PAGE=r'''async u => {const c=new AbortController();const t=setTimeout(()=>c.abort(),15000);
+  try{const r=await fetch(u,{credentials:'include',signal:c.signal});const x=await r.text();
+      return {status:r.status,text:x.slice(0,4000000)};}
+  catch(e){return {status:0,error:String(e).slice(0,200)};}finally{clearTimeout(t);}}'''
 DESCRIBE=r'''el => {
  const rect=el.getBoundingClientRect(),style=getComputedStyle(el);
  if(!rect.width||!rect.height||style.visibility==='hidden'||style.display==='none')return null;
@@ -24,9 +48,12 @@ DESCRIBE=r'''el => {
 
 
 class Browser:
-    def __init__(self,folder,policy,cancel,headless=False,channel='chrome'):
+    def __init__(self,folder,policy,cancel,headless=False,channel='chrome',media_origins=()):
         self.folder=Path(folder);self.policy=policy;self.cancel=cancel
         self.headless=headless;self.channel=channel;self.changed=False;self.refs={};self.error=None;self.blocked_requests=[]
+        # Origins that serve moving files (Pinterest's v1.pinimg.com). Only the direct, bounded file read may
+        # use them; the page itself still cannot load them, so grid videos never stream into the browser.
+        self.media_origins=tuple(media_origins);self.skipped=[]
         self.deadline=time.monotonic()+600
 
     def __enter__(self):
@@ -150,28 +177,102 @@ class Browser:
           // count as multiple pictures toward the requested collection count.
           return urls.filter(u=>/^https?:/.test(u)).slice(0,1);})''')
 
+    def pin_candidates(self,selector):
+        return self.page.locator(selector).evaluate_all(PIN_CANDIDATES)
+
+    def scope(self):
+        p=self.policy.permissions
+        return Scope(tuple(sorted(set(p.browser_origins+p.image_origins+list(self.media_origins)))),max_actions=60)
+
     def read_image(self,url):
         self.check();self.policy.url(url,images=True)
-        scope=Scope(tuple(sorted(set(self.policy.permissions.browser_origins+self.policy.permissions.image_origins))),max_actions=60)
-        data=read_url(self.context,scope,url,LIMITS['max_bytes'],time.monotonic()+30)
+        data=read_url(self.context,self.scope(),url,LIMITS['max_bytes'],time.monotonic()+30)
         return data,image_metadata(data,LIMITS)
 
-    def collect(self,plan,folder,known,record):
+    def read_media(self,url):
+        """A GIF or MP4 within the motion byte limit, from an image origin or a declared media origin."""
+        self.check()
+        if origin(url) not in self.media_origins:self.policy.url(url,images=True)
+        data=read_url(self.context,self.scope(),url,MOTION_LIMITS['max_bytes'],time.monotonic()+30)
+        return data,media_metadata(data,LIMITS)
+
+    def skip(self,url,error):
+        if len(self.skipped)<60:self.skipped.append({'url':url.split('?')[0],'reason':str(error)[:160]})
+
+    def pin_page(self,pin):
+        self.check()
+        url=origin(self.page.url)+'/pin/'+pin+'/'
+        self.policy.url(url)
+        try:result=self.page.evaluate(PIN_PAGE,url)
+        except PlaywrightError as error:raise LiveError('Pin page read failed: '+str(error)[:120]) from None
+        self.check()
+        if result.get('status')!=200:
+            raise LiveError('Pin page HTTP '+str(result.get('status'))+' '+str(result.get('error') or ''))
+        return result['text']
+
+    def motion_urls(self,candidate):
+        """Best first: a GIF pin's original next to its thumbnail, then what the pin's own page lists."""
+        tried=set()
+        if candidate['kind']=='gif':
+            url=original_gif_url(candidate['url'])
+            if url:tried.add(url);yield url,'gif',None
+        gif_origins=self.policy.permissions.image_origins
+        for found in pin_media(self.pin_page(candidate['pin']),candidate['pin'],self.media_origins,gif_origins):
+            if found['url'] in tried:continue
+            tried.add(found['url'])
+            yield found['url'],found['kind'],found.get('duration_ms')
+
+    def read_motion(self,candidate):
+        """The moving file of a GIF/video pin, or None so the caller keeps the pin's still."""
+        try:
+            for url,kind,duration in self.motion_urls(candidate):
+                if duration and duration>MOTION_LIMITS['max_seconds']*1000:
+                    self.skip(url,'Listed duration is over the motion limit');continue
+                try:
+                    data,meta=self.read_media(url)
+                except (LiveError,PermissionError) as error:
+                    self.skip(url,error);continue
+                if meta['animated']:return data,meta,url,kind
+                self.skip(url,'Not animated')
+        except (LiveError,PermissionError) as error:
+            self.skip(candidate['url'],error)
+        return None
+
+    def collect(self,plan,folder,known,record,motion=False):
+        """Download up to max_items pictures. With motion, a GIF/video pin brings its GIF or MP4 when one is
+        readable within the limits; otherwise (and for every still) the grid picture is kept as before.
+        One bad download is skipped and noted, not fatal; eight in a row end the run."""
         self.navigate(plan.start_url)
-        items=[];seen=set();seen_hashes=set(known)
+        items=[];seen=set();seen_hashes=set(known);failures=0
         folder.mkdir(parents=True,exist_ok=True)
         for _ in range(10):
             self.check()
-            for url in self.candidates(plan.image_selector):
+            for candidate in self.pin_candidates(plan.image_selector):
+                url=candidate['url']
                 if url in seen:continue
                 seen.add(url)
                 if len(seen)>500:break
-                data,meta=self.read_image(url)
+                got=None
+                if motion and candidate['kind'] in MOTION_KINDS and candidate['pin']:
+                    got=self.read_motion(candidate)
+                if got is None:
+                    try:
+                        data,meta=self.read_image(url)
+                    except (LiveError,PermissionError) as error:
+                        self.skip(url,error);failures+=1
+                        if failures>=MAX_FAILURES_IN_A_ROW:raise
+                        continue
+                    got=(data,{**meta,'frames':1,'duration_ms':0,'animated':False},url,'still')
+                failures=0
+                data,meta,source,kind=got
                 if meta['sha256'] in seen_hashes:continue
                 seen_hashes.add(meta['sha256'])
                 file=folder/(meta['sha256']+meta['extension'])
                 with file.open('xb') as output:output.write(data)
-                item={**meta,'file':str(file),'source':url}
+                item={**meta,'file':str(file),'source':source,'kind':kind}
+                if source!=url:item['preview']=url
+                if candidate.get('pin'):item['pin_id']=candidate['pin']
+                if '/originals/' in source:item['rendition']='original'
                 items.append(item);record(item)
                 if len(items)>=plan.max_items:return items
             if len(seen)>500:break

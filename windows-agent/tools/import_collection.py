@@ -19,8 +19,8 @@ sys.path[:0] = [str(ROOT), str(ROOT.parent)]
 
 from core.browser import LIMITS
 from core.collections import CollectionDB
+from core.media import media_metadata
 from core.sources import SOURCES, source_config
-from handnavigate.transfer.files import image_metadata
 
 
 def main():
@@ -56,7 +56,7 @@ def main():
         if not image.is_relative_to(file.parent):
             parser.error('Image left its result folder.')
         data = image.read_bytes()
-        meta = image_metadata(data, LIMITS)
+        meta = media_metadata(data, LIMITS)
         if meta['sha256'] != item['sha256'] or meta['sha256'] in seen:
             parser.error('Image hash mismatch or duplicate.')
         seen.add(meta['sha256'])
@@ -79,7 +79,10 @@ def main():
     stored = 0
     try:
         for item, data in verified:
-            result = db.store_image(run_id, args.source, args.topic, page, item['source'], data)
+            # The pin id is the exact source credit; the original GIF is recorded as an original rendition.
+            result = db.store_image(run_id, args.source, args.topic, page, item['source'], data,
+                                    rendition='original' if item.get('rendition') == 'original' else 'preview',
+                                    post_id=item.get('pin_id') or item.get('post_id'))
             if not result['duplicate']:
                 stored += 1
             print(json.dumps({'batch': len(verified), 'stored': stored, 'duplicate': result['duplicate']}), flush=True)

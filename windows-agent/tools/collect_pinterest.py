@@ -15,13 +15,15 @@ from urllib.parse import urlencode, urlsplit
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT.parent)]
 from core.browser import Browser, LIMITS
+from core.media import MEDIA_SUFFIXES, media_metadata
 from core.models import Permissions, Plan
 from core.policy import Policy, checked_path
 from core.runtime import ProcessLock
-from handnavigate.transfer.files import image_metadata
+from core.sources import SOURCES, wants_motion
 
 ORIGINS=['https://www.pinterest.com','https://in.pinterest.com','https://s.pinimg.com','https://s1.pinimg.com','https://s2.pinimg.com']
 IMAGE_ORIGINS=['https://i.pinimg.com']
+MEDIA_ORIGINS=SOURCES['pinterest']['media_origins']
 
 
 def source_url(topic,page_url=''):
@@ -36,12 +38,12 @@ def source_url(topic,page_url=''):
 
 def verified_inventory(folder,items,expected):
     files=list(folder.glob('*'))
-    actual={p.name for p in files if p.is_file() and p.suffix.lower() in ('.jpg','.jpeg','.png','.webp')}
+    actual={p.name for p in files if p.is_file() and p.suffix.lower() in MEDIA_SUFFIXES}
     hashes=set()
     for item in items:
         file=checked_path(item['file'])
         if not file.is_relative_to(folder.resolve()):raise ValueError('Image path left the chosen result folder.')
-        meta=image_metadata(file.read_bytes(),LIMITS)
+        meta=media_metadata(file.read_bytes(),LIMITS)
         if meta['sha256']!=item['sha256']:raise ValueError('Image changed before final verification.')
         if meta['sha256'] in hashes:raise ValueError('Duplicate bytes in result folder.')
         hashes.add(meta['sha256'])
@@ -57,6 +59,8 @@ def main():
     parser.add_argument('--count',type=int,default=20,choices=range(1,21))
     parser.add_argument('--output',required=True)
     parser.add_argument('--channel',default='chrome')
+    parser.add_argument('--motion',choices=('auto','on','off'),default='auto',
+                        help='Bring GIF/video pins as GIF or MP4; auto = on for GIF topics')
     args=parser.parse_args()
     if not os.environ.get('GITHUB_ACTIONS') and os.environ.get('HANDNAVIGATE_REMOTE_RUNNER')!='1':
         parser.error('This acceptance target runs remotely. Set HANDNAVIGATE_REMOTE_RUNNER=1 on the chosen VM.')
@@ -65,6 +69,7 @@ def main():
     except ValueError as error:parser.error(str(error))
     runtime=checked_path(args.profile_data) if args.profile_data else None
     if runtime and not (runtime/'browser-profile').is_dir():parser.error('The chosen VM profile does not exist. Complete manual login first.')
+    motion=args.motion=='on' or (args.motion=='auto' and wants_motion('pinterest',args.topic,url))
     output=checked_path(args.output)
     output.mkdir(parents=True,exist_ok=True)
     if any(output.iterdir()):parser.error('Choose a new empty output folder for this run.')
@@ -72,23 +77,27 @@ def main():
     report={'checked_at':datetime.now(timezone.utc).isoformat(),'executor':platform.platform(),
             'remote':True,'github_run':os.environ.get('GITHUB_RUN_ID'),'topic':args.topic,'requested':args.count,
             'session_mode':'saved_profile' if runtime else 'guest','upload_used':False,
-            'source':'Pinterest browser','source_url':url,'status':'RUNNING','items':[]}
+            'source':'Pinterest browser','source_url':url,'motion':motion,'status':'RUNNING','items':[]}
     report_file=output/'result.json'
     def save():report_file.write_text(json.dumps(report,indent=2),encoding='utf-8')
-    save();cancel=threading.Event();timer=threading.Timer(240,cancel.set);timer.start()
+    # A moving pin costs a pin-page read and a larger file, so motion runs get more time (still under the
+    # browser's own 10-minute bound).
+    save();cancel=threading.Event();timer=threading.Timer(480 if motion else 240,cancel.set);timer.start()
     started=time.monotonic()
     try:
         policy=Policy(Permissions(browser_origins=ORIGINS,image_origins=IMAGE_ORIGINS))
         plan=Plan(name='Pinterest guest collection',instruction='Download public Pinterest images into the chosen folder',
                   kind='images',start_url=url,image_selector='a[href*="/pin/"] img:not([data-test-id="gated-pin-image"])',max_items=args.count)
-        with ProcessLock(runtime or output/'private-runtime'), Browser(runtime or output/'private-runtime',policy,cancel,headless=True,channel=args.channel) as browser:
+        with ProcessLock(runtime or output/'private-runtime'), Browser(runtime or output/'private-runtime',policy,cancel,headless=True,channel=args.channel,
+                                                                  media_origins=MEDIA_ORIGINS) as browser:
             try:
                 def record(item):
                     report['items'].append(item);save()
                     print(json.dumps({'downloaded':len(report['items']),'requested':args.count}),flush=True)
-                browser.collect(plan,images,set(),record)
+                browser.collect(plan,images,set(),record,motion=motion)
             finally:
                 try:
+                    report['skipped']=browser.skipped
                     report['blocked_requests']=browser.blocked_requests
                     report['page']={'url':browser.page.url,'title':browser.page.title(),
                         'image_matches':browser.page.locator(plan.image_selector).count(),
@@ -108,6 +117,7 @@ def main():
         report['status']='CANCELLED' if cancel.is_set() else 'FAILED';report['error']=str(error)[:1000]
     finally:
         timer.cancel();report['downloaded']=len(report['items']);report['seconds']=round(time.monotonic()-started,2)
+        report['kinds']={kind:sum(1 for i in report['items'] if i.get('kind',kind)==kind) for kind in ('still','gif','video')}
         # Only relative paths belong in the downloadable manifest; profiles and
         # browser state are excluded from the workflow's artifact upload.
         for item in report['items']:item['file']='pictures/'+Path(item['file']).name

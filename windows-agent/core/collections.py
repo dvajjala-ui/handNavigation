@@ -18,13 +18,15 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.rows import dict_row
 
-from handnavigate.transfer.files import image_metadata
 from .browser import Browser, LIMITS
+from .media import media_metadata
 from .models import Permissions, Plan
 from .policy import Policy
-from .sources import SOURCES, source_config
+from .sources import SOURCES, source_config, wants_motion
 
 BUCKET='handnavigate-images'
+# GIF and MP4 joined the stills on 2026-12-09 (migrations/003_motion_media.sql allows them in the table too).
+BUCKET_MIMES=['image/jpeg','image/png','image/webp','image/gif','video/mp4']
 ROOT=Path(__file__).resolve().parents[1]
 TOPIC=re.compile(r'^[a-z][a-z0-9_]{1,39}$')
 TIME=re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
@@ -92,12 +94,19 @@ class CollectionDB:
             raise RuntimeError('Storage bucket lookup failed.')
         if status in (400,404):
             body={'name':BUCKET,'id':BUCKET,'public':False,'file_size_limit':26214400,
-                  'allowed_mime_types':['image/jpeg','image/png','image/webp']}
+                  'allowed_mime_types':BUCKET_MIMES}
             self.storage('POST','bucket',json.dumps(body).encode(),'application/json')
         # A preexisting public bucket is never silently reused.
         _,raw=self.storage('GET','bucket/'+BUCKET)
-        if json.loads(raw).get('public') is not False:
+        bucket=json.loads(raw)
+        if bucket.get('public') is not False:
             raise RuntimeError('The collection bucket must be private.')
+        allowed=bucket.get('allowed_mime_types')
+        if allowed and any(mime not in allowed for mime in BUCKET_MIMES):
+            # Additive only: keep every type already allowed, keep it private and keep its size limit.
+            body={'public':False,'allowed_mime_types':sorted(set(allowed)|set(BUCKET_MIMES)),
+                  'file_size_limit':bucket.get('file_size_limit') or 26214400}
+            self.storage('PUT','bucket/'+BUCKET,json.dumps(body).encode(),'application/json')
 
     def upload_verified(self,source,topic,data,meta):
         path=f"{source}/{topic}/{meta['sha256']}{meta['extension']}"
@@ -110,7 +119,7 @@ class CollectionDB:
 
     def store_image(self,run_id,source,topic,page_url,source_url,data,rendition='preview',post_id=None):
         if source not in SOURCES or not TOPIC.fullmatch(topic):raise ValueError('Invalid source/topic.')
-        meta=image_metadata(data,LIMITS)
+        meta=media_metadata(data,LIMITS)
         with self.connect() as db:
             previous=db.execute('select id from public.collected_images where sha256=%s',(meta['sha256'],)).fetchone()
         if previous:return {'id':str(previous['id']),'duplicate':True,'sha256':meta['sha256']}
@@ -311,8 +320,10 @@ class CollectionCoordinator:
             folder=self.store.folder/'collection-downloads'/run_id
             with self.db.connect() as conn:
                 known={x['sha256'] for x in conn.execute('select sha256 from public.collected_images')}
-            with Browser(self.store.folder,policy,self.runner.cancel,headless=True,channel=self.channel) as browser:
-                items=browser.collect(plan,folder,known,lambda _item:None)
+            motion=wants_motion(job['source'],topic['key'],topic['label'],url)
+            with Browser(self.store.folder,policy,self.runner.cancel,headless=True,channel=self.channel,
+                         media_origins=config.get('media_origins',())) as browser:
+                items=browser.collect(plan,folder,known,lambda _item:None,motion=motion)
                 if not items:
                     # Report a wall instead of pushing through it. No credential is entered,
                     # no challenge is answered, and no substitute source is used.
@@ -324,7 +335,8 @@ class CollectionCoordinator:
             downloaded=len(items)
             for item in items:
                 if self.runner.cancel.is_set():raise InterruptedError('Collection stopped.')
-                result=self.db.store_image(run_id,job['source'],topic['key'],url,item['source'],Path(item['file']).read_bytes())
+                result=self.db.store_image(run_id,job['source'],topic['key'],url,item['source'],Path(item['file']).read_bytes(),
+                    rendition='original' if item.get('rendition')=='original' else 'preview',post_id=item.get('pin_id'))
                 if not result['duplicate']:stored+=1
             status='VERIFIED' if stored==job['image_count'] else 'PARTIAL'
             self.db.finish_run(run_id,status,downloaded,stored)

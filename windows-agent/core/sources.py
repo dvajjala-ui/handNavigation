@@ -20,6 +20,9 @@ SOURCES = {
         'url_column': 'pinterest_url',
         'browser_origins': PINTEREST_BROWSER_ORIGINS,
         'image_origins': ['https://i.pinimg.com'],
+        # GIF pins' originals come from i.pinimg.com; video pins' MP4 files from v1.pinimg.com, read directly
+        # (bounded), never loaded by the page.
+        'media_origins': ['https://v1.pinimg.com'],
         'image_selector': 'a[href*="/pin/"] img:not([data-test-id="gated-pin-image"])',
         'gated_selector': '[data-test-id="gated-pin-image"]',
         'wall_markers': ('log in', 'sign up', 'continue with', 'access denied'),
@@ -32,6 +35,7 @@ SOURCES = {
         'image_origins': ['https://i.redd.it', 'https://preview.redd.it',
                           'https://external-preview.redd.it', 'https://styles.reddit.com',
                           'https://emoji.reddit.com'],
+        'media_origins': [],
         # One displayed post thumbnail contributes one URL; srcset variants of the
         # same picture must not count toward the requested number of images.
         'image_selector': 'a[href*="/comments/"] img',
@@ -46,6 +50,11 @@ def source_config(key):
     if key not in SOURCES:
         raise ValueError('Unknown image source. Choose ' + ' or '.join(sorted(SOURCES)) + '.')
     return SOURCES[key]
+
+
+def wants_motion(source, *names):
+    """GIF topics (by label, key or search URL) bring a pin's GIF or MP4 instead of its still thumbnail."""
+    return source == 'pinterest' and any('gif' in str(name or '').lower() for name in names)
 
 
 # Origins a collection run may load, versus the smaller set a person may be sent
