@@ -39,6 +39,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           windows-agent/.venv/Scripts/python.exe -m playwright install chrome
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          windows-agent/.venv/Scripts/python.exe -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows executable
         run: ./windows-agent/Build.ps1
       - name: Run core, browser and packaged executable checks
