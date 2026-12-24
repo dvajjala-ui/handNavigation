@@ -160,7 +160,12 @@ class CollectionDB:
         with self.connect() as db:
             row=db.execute('select storage_path,sha256,mime_type from public.collected_images where id=%s',(image_id,)).fetchone()
         if not row:raise ValueError('Image not found.')
-        _,data=self.storage('GET','object/authenticated/'+BUCKET+'/'+row['storage_path'])
+        path=row['storage_path']
+        status,data=self.storage('GET','object/authenticated/'+BUCKET+'/'+path,allow={400,404})
+        if status in (400,404):
+            # Our copy may be cleared once the sticker queue has its own: same bytes, filed by hash.
+            sha=row['sha256']
+            _,data=self.storage('GET',f"object/authenticated/sources/{path.split('/')[0]}/{sha[:2]}/{sha}{Path(path).suffix}")
         if hashlib.sha256(data).hexdigest()!=row['sha256']:raise RuntimeError('Stored image failed hash verification.')
         return data,row['mime_type']
 

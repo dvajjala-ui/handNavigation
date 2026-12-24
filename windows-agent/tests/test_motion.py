@@ -1,4 +1,5 @@
 """Moving pictures: GIF/MP4 validation, Pinterest pin reading, and the collector's motion path in real Chromium."""
+import hashlib
 import io
 import json
 import struct
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -191,6 +193,38 @@ class BucketTests(unittest.TestCase):
         for mime in ('image/jpeg', 'image/png', 'image/webp', 'image/gif', 'video/mp4'):
             self.assertIn("'" + mime + "'", sql)
         self.assertIn('drop constraint if exists collected_images_mime_type_check', sql)
+
+
+class ClearedCopyTests(unittest.TestCase):
+    """The bucket's copy may be cleared once the sticker queue holds the same picture in `sources`."""
+
+    def read(self, stored):
+        data = png('red'); sha = hashlib.sha256(data).hexdigest()
+        row = {'storage_path': f'pinterest/memes/{sha}.png', 'sha256': sha, 'mime_type': 'image/png'}
+        db = CollectionDB.__new__(CollectionDB); asked = []
+
+        class Connection:
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def execute(self, *_): return self
+            def fetchone(self): return row
+
+        def storage(method, path, data_=None, content_type=None, allow=None):
+            asked.append(path)
+            if 'handnavigate-images' in path and stored == 'cleared': return 400, b'Object not found'
+            return 200, b'other' if stored == 'changed' else data
+        db.connect = Connection; db.storage = storage
+        return db.image_bytes(str(uuid.uuid4())), asked, data, sha
+
+    def test_own_copy_first_then_the_queues_copy(self):
+        found, asked, data, _ = self.read('kept')
+        self.assertEqual((found, len(asked)), ((data, 'image/png'), 1))
+        found, asked, data, sha = self.read('cleared')
+        self.assertEqual(found, (data, 'image/png'))
+        self.assertEqual(asked[-1], f'object/authenticated/sources/pinterest/{sha[:2]}/{sha}.png')
+
+    def test_a_changed_picture_is_still_refused(self):
+        with self.assertRaises(RuntimeError): self.read('changed')
 
 
 class MotionCollectionTests(unittest.TestCase):
