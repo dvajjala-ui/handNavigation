@@ -213,3 +213,7 @@ See `research/SECURITY_MODEL_V03.md` for limits, including download size validat
 | `check_ui_v03.py` | Rendered preview and explicitly stubbed editable UI checks |
 
 Nothing has been committed or pushed to `dvajjala-ui/handNavigation`.
+
+## StickerDock collector
+
+[Collector TODO](docs/NEXT.md) · [Live checks](docs/status/collector.md) · [Oracle runbook](docs/ORACLE_VM.md)
